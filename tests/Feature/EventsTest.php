@@ -1,0 +1,118 @@
+<?php
+
+declare(strict_types=1);
+
+use Plumber\App;
+use Plumber\Container\Container;
+use Plumber\Events\EventDispatcher;
+use Plumber\Events\Events;
+use Plumber\Events\ListenerProvider;
+use Plumber\Http\Factory\HttpFactory;
+use Plumber\Events\Tests\Support\Fixture\Event\AuditTrail;
+use Plumber\Events\Tests\Support\Fixture\Event\Mailbox;
+use Plumber\Events\Tests\Support\Fixture\Event\SendWelcomeEmail;
+use Plumber\Events\Tests\Support\Fixture\Event\UserEvent;
+use Plumber\Events\Tests\Support\Fixture\Event\UserRegistered;
+use Psr\EventDispatcher\EventDispatcherInterface;
+use Psr\EventDispatcher\ListenerProviderInterface;
+
+describe('Events extension', function (): void {
+    it('binds a PSR-14 dispatcher and provider, shared', function (): void {
+        $app = new App()->extend(new Events());
+
+        expect($app->container->get(EventDispatcherInterface::class))->toBeInstanceOf(EventDispatcher::class)
+            ->and($app->container->get(EventDispatcherInterface::class))
+            ->toBe($app->container->get(EventDispatcherInterface::class))
+            ->and($app->container->get(ListenerProviderInterface::class))->toBeInstanceOf(ListenerProvider::class);
+    });
+
+    it('lets a handler dispatch through an autowired dispatcher to listeners registered on the extension', function (): void {
+        $app = new App()->extend($events = new Events());
+        $mailbox = new Mailbox();
+        $app->container->instance(Mailbox::class, $mailbox);
+        $events->listen(UserRegistered::class, SendWelcomeEmail::class)
+            ->listen(UserEvent::class, [AuditTrail::class, 'record'])
+            ->listen(UserRegistered::class, static function (UserRegistered $event): void {
+                $event->heardBy[] = 'closure';
+            });
+        $app->post(
+            '/users',
+            static fn(EventDispatcherInterface $events): array => $events->dispatch(new UserRegistered('ada@x.io'))->heardBy,
+        );
+
+        $response = $app->handle(new HttpFactory()->createServerRequest('POST', '/users'));
+
+        expect($response->getStatusCode())->toBe(200)
+            ->and(json_decode((string) $response->getBody(), true))
+            ->toBe([SendWelcomeEmail::class, 'audit', 'closure'])
+            ->and($mailbox->sent)->toBe(['welcome ada@x.io']);
+    });
+
+    it('answers a listener failure like any handler failure: a logged 500', function (): void {
+        $app = new App()->extend($events = new Events());
+        $events->listen(UserRegistered::class, static fn() => throw new RuntimeException('boom'));
+        $app->get('/x', static fn(EventDispatcherInterface $events): object => $events->dispatch(new UserRegistered()));
+        $logged = [];
+        $app->container->instance(Psr\Log\LoggerInterface::class, new class($logged) extends Psr\Log\AbstractLogger {
+            public function __construct(
+                private array &$logged,
+            ) {}
+
+            public function log($level, string|Stringable $message, array $context = []): void
+            {
+                $this->logged[] = $context['message'] ?? $message;
+            }
+        });
+
+        $response = $app->handle(new HttpFactory()->createServerRequest('GET', '/x'));
+
+        expect($response->getStatusCode())->toBe(500)
+            ->and($logged)->toBe(['boom']);
+    });
+
+    it('keeps a dispatcher or provider registered before the extension', function (): void {
+        $container = new Container();
+        $provider = new ListenerProvider($container);
+        $container->instance(ListenerProviderInterface::class, $provider);
+        new App($container)->extend($events = new Events());
+        $events->listen(stdClass::class, static function (stdClass $e): void {
+            $e->heard = true;
+        });
+
+        $event = $container->get(EventDispatcherInterface::class)->dispatch(new stdClass());
+
+        expect($container->get(ListenerProviderInterface::class))->toBe($provider)
+            ->and($event->heard ?? false)->toBeTrue();
+
+        $custom = new EventDispatcher(new ListenerProvider());
+        $other = new Container();
+        $other->instance(EventDispatcherInterface::class, $custom);
+
+        expect(new App($other)->extend(new Events())->container->get(EventDispatcherInterface::class))->toBe($custom);
+    });
+
+    it('refuses listen() when ListenerProviderInterface is bound to a provider of another kind', function (): void {
+        $container = new Container();
+        $container->instance(ListenerProviderInterface::class, new class implements ListenerProviderInterface {
+            public function getListenersForEvent(object $event): iterable
+            {
+                return [];
+            }
+        });
+
+        $events = new Events();
+        new App($container)->extend($events);
+
+        expect(fn(): Events => $events->listen(stdClass::class, static fn() => null))
+            ->toThrow(LogicException::class, 'bound to another provider');
+    });
+
+    it('refuses listen() before the extension is registered', function (): void {
+        expect(fn(): Events => new Events()->listen(stdClass::class, static fn() => null))
+            ->toThrow(LogicException::class, 'Register the extension first');
+    });
+
+    it('leaves an app without the extension free of event bindings', function (): void {
+        expect(new App()->container->has(EventDispatcherInterface::class))->toBeFalse();
+    });
+});
